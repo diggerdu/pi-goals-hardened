@@ -1,4 +1,4 @@
-import { isContextOverflow } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, isContextOverflow } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { auditGoal, type AuditAttempt } from "./audit.ts";
@@ -21,6 +21,8 @@ type Goal = {
   needsCheck: boolean;
   reviewHistory?: AuditAttempt[];
 };
+
+const modelId = (model: NonNullable<ExtensionContext["model"]>) => `${model.provider}/${model.id}`;
 
 function readReviewHistory(value: unknown): AuditAttempt[] {
   if (!Array.isArray(value)) return [];
@@ -45,7 +47,12 @@ export default function goalExtension(pi: ExtensionAPI) {
   let claim: string | undefined;
   let review: AbortController | undefined;
   let backoff: ReturnType<typeof setTimeout> | undefined;
-  let fallback: ReturnType<ExtensionContext["modelRegistry"]["find"]>;
+  let fallback: {
+    model: NonNullable<ExtensionContext["model"]>;
+    thinking: Parameters<ExtensionAPI["setThinkingLevel"]>[0];
+    timeout: number;
+  } | undefined;
+  let failureSince: number | undefined;
   let failure: "account" | "retry" | undefined;
   let retries = 0;
   let waitedMs = 0;
@@ -60,7 +67,7 @@ export default function goalExtension(pi: ExtensionAPI) {
   function reset() {
     review?.abort();
     clearBackoff();
-    claim = failure = undefined;
+    claim = failure = failureSince = undefined;
     turns = reviews = retries = waitedMs = 0;
   }
 
@@ -113,19 +120,45 @@ export default function goalExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("goal-fallback", {
-    description: "Authorize a backup provider/model for this session's goal, or use /goal-fallback off",
+    description: "Show Goal fallback status, or use /goal-fallback on|off",
     async handler(args, ctx) {
-      if (!ctx.isIdle()) return ctx.ui.notify("Set the backup model while Pi is idle.", "warning");
       const text = args.trim();
+      if (!text) {
+        const state = fallback
+          ? `Goal fallback: ${modelId(fallback.model)}, thinking ${fallback.thinking}, timeout ${fallback.timeout / MINUTE}m${ctx.model && modelId(ctx.model) === modelId(fallback.model) ? " (already selected)" : ""}.`
+          : "Goal fallback is off.";
+        return ctx.ui.notify(state, "info");
+      }
+      if (text !== "on" && text !== "off") return ctx.ui.notify("Use /goal-fallback [on|off].", "warning");
+      if (!ctx.isIdle()) return ctx.ui.notify("Change Goal fallback while Pi is idle.", "warning");
       if (text === "off") {
         fallback = undefined;
+        if (failure === "account" && backoff !== undefined) {
+          pause(ctx, "Goal paused after an account error. Use /goal resume when ready.");
+        }
         return ctx.ui.notify("Goal fallback disabled.", "info");
       }
-      const [, provider, id] = /^([^/]+)\/(.+)$/.exec(text) ?? [];
-      const model = provider && id ? ctx.modelRegistry.find(provider, id) : undefined;
-      if (!model) return ctx.ui.notify("Use /goal-fallback <configured-provider/model> or /goal-fallback off.", "warning");
-      fallback = model;
-      ctx.ui.notify(`Goal fallback authorized: ${model.provider}/${model.id}. It can receive this session's context.`, "info");
+      if (!ctx.hasUI) return ctx.ui.notify("Goal fallback setup requires interactive UI.", "warning");
+      if (backoff !== undefined) return ctx.ui.notify("Pause the goal before changing its backup model during backoff.", "warning");
+      const available = ctx.scopedModels.length ? ctx.scopedModels.map(entry => entry.model) : ctx.modelRegistry.getAvailable();
+      const models = available.filter(model => !ctx.model || modelId(model) !== modelId(ctx.model));
+      if (!models.length) return ctx.ui.notify("No other available model to use as a backup.", "warning");
+      const selected = await ctx.ui.select("Goal backup model (can receive this session's context)", models.map(modelId));
+      const model = models.find(candidate => modelId(candidate) === selected);
+      if (!model) return;
+      const levels = getSupportedThinkingLevels(model);
+      const choice = await ctx.ui.select("Backup thinking level", levels);
+      const thinking = levels.find(level => level === choice);
+      if (!thinking) return;
+      const input = await ctx.ui.input("Switch after consecutive API failures (minutes, 1-720)", "15");
+      if (input === undefined) return;
+      const minutes = Number(input.trim() || "15");
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > RETRY_BUDGET / MINUTE) {
+        return ctx.ui.notify("Enter a whole number of minutes from 1 to 720.", "warning");
+      }
+      if (!ctx.isIdle() || backoff !== undefined) return ctx.ui.notify("Goal fallback was not changed because Pi started work.", "warning");
+      fallback = { model, thinking, timeout: minutes * MINUTE };
+      ctx.ui.notify(`Goal fallback enabled: ${modelId(model)}, thinking ${thinking}, timeout ${minutes}m.`, "info");
     },
   });
 
@@ -200,7 +233,7 @@ export default function goalExtension(pi: ExtensionAPI) {
       return;
     }
     if (event.outcome !== "completed") return;
-    failure = undefined;
+    failure = failureSince = undefined;
     retries = waitedMs = 0;
     if (++turns >= MAX_TURNS && !claim) {
       pause(ctx, "Goal paused at the 30-turn limit. Use /goal resume to continue.");
@@ -215,9 +248,27 @@ export default function goalExtension(pi: ExtensionAPI) {
       if (event.outcome !== "error") return pause(ctx, "Goal paused after cancellation.");
       const resume = message(`Resume the active goal after an API failure: ${current.objective}\nContinue from existing work and tool results. Do not repeat completed actions.`);
       if (ctx.hasPendingMessages()) return;
-      if (failure === "retry" && waitedMs < RETRY_BUDGET && (ctx.mode === "tui" || ctx.mode === "rpc")) {
-        const ms = Math.min(2 * MINUTE * 2 ** retries, MAX_RETRY_DELAY, RETRY_BUDGET - waitedMs);
-        ctx.ui.setStatus(ENTRY, `goal: retry ${retries + 1} in ${ms / MINUTE}m`);
+      const now = performance.now();
+      const backup = failure && fallback && (!ctx.model || modelId(fallback.model) !== modelId(ctx.model)) ? fallback : undefined;
+      const remaining = backup ? Math.ceil(backup.timeout - (now - (failureSince ??= now))) : Infinity;
+      if (backup && remaining <= 0) {
+        const switched = await pi.setModel(backup.model).catch(() => false);
+        if (goal !== current) return;
+        if (switched) {
+          pi.setThinkingLevel(backup.thinking);
+          failureSince = undefined;
+          retries = waitedMs = 0;
+          ctx.ui.notify(`Goal switched to ${modelId(backup.model)} after its ${backup.timeout / MINUTE}m fallback timeout.`, "info");
+          return ctx.hasPendingMessages() ? undefined : { entries: [...event.entries, resume], continue: true };
+        }
+        return pause(ctx, "Goal paused because the backup model could not be selected. Use /goal resume when ready.");
+      }
+      const wait = failure === "retry" && waitedMs < RETRY_BUDGET
+        ? Math.min(2 * MINUTE * 2 ** retries, MAX_RETRY_DELAY, RETRY_BUDGET - waitedMs, remaining)
+        : backup ? remaining : undefined;
+      if (wait !== undefined && (ctx.mode === "tui" || ctx.mode === "rpc")) {
+        const ms = wait;
+        ctx.ui.setStatus(ENTRY, `goal: retry ${retries + 1} in ${Math.ceil(ms / MINUTE)}m`);
         backoff = setTimeout(function retryGoal() {
           backoff = undefined;
           if (goal !== current) return;
@@ -232,16 +283,6 @@ export default function goalExtension(pi: ExtensionAPI) {
         }, ms);
         backoff.unref();
         return;
-      }
-      if (failure === "account" && fallback &&
-        (fallback.provider !== ctx.model?.provider || fallback.id !== ctx.model?.id)) {
-        const backup = fallback;
-        const switched = await pi.setModel(backup).catch(() => false);
-        if (goal !== current) return;
-        if (switched) {
-          ctx.ui.notify(`Goal switched to ${backup.provider}/${backup.id} after an account error.`, "info");
-          return ctx.hasPendingMessages() ? undefined : { entries: [...event.entries, resume], continue: true };
-        }
       }
       return pause(ctx, failure === "account"
         ? "Goal paused after an account error. Restore access or switch models, then use /goal resume."

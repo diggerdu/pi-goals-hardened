@@ -30,6 +30,7 @@ test("Pi RPC: gated completion, bounded gateway retries and opt-in account fallb
     () => submit("I wrote the required line to evidence.txt."), check, read, approve,
     unavailable, unavailable, submit, read, approve,
     quota, quota, submit, read, approve,
+    quota, quota, submit, read, approve,
     ...Array(12).fill(unclear), unclear,
   ];
   const server = createServer(async (req, res) => {
@@ -54,15 +55,19 @@ test("Pi RPC: gated completion, bounded gateway retries and opt-in account fallb
   try {
     const url = `http://127.0.0.1:${server.address().port}/v1`;
     const provider = id => ({ baseUrl: url, api: "openai-completions", apiKey: "mock-key",
-      models: [{ id, name: id, contextWindow: 32_000, maxTokens: 4096 }],
+      models: [{ id, name: id, reasoning: id === "goal-backup", contextWindow: 32_000, maxTokens: 4096 }],
     });
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { mock: provider("goal-test"), backup: provider("goal-backup") } }));
     await writeFile(join(agent, "settings.json"), JSON.stringify({ retry: { maxRetries: 1, baseDelayMs: 10 } }));
     // Accelerate only Goal's retry timer; the status records the real planned delays.
     const clock = encodeURIComponent(`
       const timer = globalThis.setTimeout;
-      globalThis.setTimeout = (fn, ms, ...args) =>
-        timer(fn, fn.name === "retryGoal" ? 300 : ms, ...args);
+      const now = performance.now.bind(performance);
+      let elapsed = 0;
+      Object.defineProperty(performance, "now", { value: () => now() + elapsed });
+      globalThis.setTimeout = (fn, ms, ...args) => fn.name === "retryGoal"
+        ? timer(() => { elapsed += ms; fn(...args); }, 300)
+        : timer(fn, ms, ...args);
     `);
     child = spawn(process.env.PI_BIN ?? join(homedir(), ".pi/agent/bin/pi"), [
       "--offline", "--no-approve", "--no-extensions", "--no-skills", "--no-context-files", "--mode", "rpc", "--no-session",
@@ -143,9 +148,33 @@ test("Pi RPC: gated completion, bounded gateway retries and opt-in account fallb
     const paused = await run("/goal Verify evidence.txt again.");
     assert.equal(14, requests.length);
     assert.ok(paused.some(e => e.type === "extension_ui_request" && e.message?.includes("Goal paused after an account error")));
-    await rpc("prompt", { message: "/goal-fallback backup/goal-backup" });
-    await run("/goal resume");
-    assert.deepEqual(requests.slice(13).map(r => r.model), ["goal-test", "goal-test", "goal-backup", "goal-backup", "goal-backup"]);
+    await rpc("prompt", { message: "/goal-fallback" });
+    assert.ok(events.some(e => e.message === "Goal fallback is off."));
+    const wizardStart = events.length;
+    const wizard = rpc("prompt", { message: "/goal-fallback on" });
+    async function answer(method, title, value) {
+      const event = await waitFor(e => events.indexOf(e) >= wizardStart && e.method === method && e.title?.startsWith(title));
+      if (event.options) assert.ok(event.options.includes(value));
+      child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: event.id, value })}\n`);
+    }
+    await answer("select", "Goal backup model", "backup/goal-backup");
+    await answer("select", "Backup thinking level", "high");
+    await answer("input", "Switch after consecutive API failures", "3");
+    await wizard;
+    await rpc("prompt", { message: "/goal-fallback" });
+    assert.ok(events.some(e => e.message === "Goal fallback: backup/goal-backup, thinking high, timeout 3m."));
+    const recovered = await run("/goal resume", completed);
+    assert.ok(recovered.some(e => e.statusText === "goal: retry 1 in 3m"));
+    assert.deepEqual(requests.slice(14).map(r => r.model), Array(4).fill("goal-test"));
+    const beforeFallback = requests.length;
+    const fallbackStart = events.length;
+    await rpc("prompt", { message: "/goal Verify evidence after a persistent account error." });
+    await waitFor(e => events.indexOf(e) >= fallbackStart && e.statusText === "goal: retry 1 in 3m");
+    assert.equal(requests.length, beforeFallback + 1);
+    const fallbackFinished = await waitFor(e => events.indexOf(e) >= fallbackStart && completed(e));
+    await waitFor(e => e.type === "agent_settled" && events.indexOf(e) > events.indexOf(fallbackFinished));
+    assert.deepEqual(requests.slice(beforeFallback).map(r => r.model), ["goal-test", "goal-test", "goal-backup", "goal-backup", "goal-backup"]);
+    assert.equal((await rpc("get_state")).thinkingLevel, "high");
     const beforeUnclear = requests.length;
     const exhausted = await run("/goal Recheck evidence after a gateway failure.", e => e.message?.includes?.("Goal paused after 12 hours"));
     assert.equal(exhausted.filter(e => e.type === "auto_retry_start").length, 0);
