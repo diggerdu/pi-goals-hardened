@@ -1,0 +1,302 @@
+import { isContextOverflow } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { auditGoal, type AuditAttempt } from "./audit.ts";
+
+const ENTRY = "maintain-goal-v1";
+const TOOL = "submit_goal";
+const MAX_TURNS = 30;
+const MAX_REVIEWS = 3;
+const REVIEW_HISTORY_LIMIT = 6;
+const MINUTE = 60_000;
+const MAX_RETRY_DELAY = 128 * MINUTE;
+const RETRY_BUDGET = 12 * 60 * MINUTE;
+// shortcut: providers expose inconsistent error text; extend with observed quota/auth codes as needed.
+const ACCOUNT_ERROR = /insufficient_quota|usage[\s_-]+limit|quota[\s_-]+(?:exceeded|exhausted)|out of budget|insufficient.balance|billing|GoUsageLimitError|FreeUsageLimitError|"code"\s*:\s*"?1308\b|\b(?:401|403|402|unauthorized|invalid_api_key)\b/i;
+const NO_KEY = /no (?:api key|credentials) for|missing (?:api key|credentials)/i;
+
+type Goal = {
+  objective: string;
+  status: "active" | "paused" | "complete";
+  needsCheck: boolean;
+  reviewHistory?: AuditAttempt[];
+};
+
+function readReviewHistory(value: unknown): AuditAttempt[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-REVIEW_HISTORY_LIMIT).flatMap(attempt => {
+    if (!attempt || typeof attempt.claim !== "string" || typeof attempt.reason !== "string" ||
+      (attempt.verdict !== "approve" && attempt.verdict !== "reject" && attempt.verdict !== "error")) return [];
+    return [{
+      claim: attempt.claim.slice(0, 4000), verdict: attempt.verdict, reason: attempt.reason.slice(0, 2000),
+      ...(typeof attempt.reviewerReason === "string" ? { reviewerReason: attempt.reviewerReason.slice(0, 2000) } : {}),
+    }];
+  });
+}
+
+function recordReview(goal: Goal, attempt: AuditAttempt): Goal {
+  // shortcut: keep the latest six attempts in each snapshot; use a separate ledger if longer histories are needed.
+  return { ...goal, reviewHistory: [...(goal.reviewHistory ?? []), attempt].slice(-REVIEW_HISTORY_LIMIT) };
+}
+
+export default function goalExtension(pi: ExtensionAPI) {
+  let goal: Goal | null = null;
+  let command: string | undefined;
+  let claim: string | undefined;
+  let review: AbortController | undefined;
+  let backoff: ReturnType<typeof setTimeout> | undefined;
+  let fallback: ReturnType<ExtensionContext["modelRegistry"]["find"]>;
+  let failure: "account" | "retry" | undefined;
+  let retries = 0;
+  let waitedMs = 0;
+  let turns = 0;
+  let reviews = 0;
+
+  function clearBackoff() {
+    clearTimeout(backoff);
+    backoff = undefined;
+  }
+
+  function reset() {
+    review?.abort();
+    clearBackoff();
+    claim = failure = undefined;
+    turns = reviews = retries = waitedMs = 0;
+  }
+
+  function save(next: Goal | null, ctx: ExtensionContext) {
+    pi.appendEntry(ENTRY, next);
+    goal = next;
+    ctx.ui.setStatus(ENTRY, next ? `goal: ${next.status}` : undefined);
+  }
+
+  function pause(ctx: ExtensionContext, reason?: string) {
+    reset();
+    if (goal?.status === "active") save({ ...goal, status: "paused" }, ctx);
+    if (reason) ctx.ui.notify(reason, "warning");
+  }
+
+  function start(next: Goal, ctx: ExtensionContext) {
+    reset();
+    save(next, ctx);
+    pi.sendMessage({ customType: ENTRY, content: `Active goal:\n${next.objective}\nWhen verified, call ${TOOL} with the concrete evidence.`, display: true }, { triggerTurn: true });
+  }
+
+  function restore(ctx: ExtensionContext) {
+    reset();
+    command = fallback = undefined;
+    const entry = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === ENTRY);
+    const data = entry?.type === "custom" ? entry.data as Partial<Goal> | null : null;
+    goal = data && typeof data.objective === "string" && typeof data.needsCheck === "boolean" &&
+      (data.status === "active" || data.status === "paused" || data.status === "complete")
+      ? {
+        objective: data.objective, needsCheck: data.needsCheck, status: data.status === "complete" ? "complete" : "paused",
+        reviewHistory: readReviewHistory(data.reviewHistory),
+      } : null;
+    ctx.ui.setStatus(ENTRY, goal ? `goal: ${goal.status}` : undefined);
+  }
+
+  pi.on("session_start", (_event, ctx) => restore(ctx));
+  pi.on("session_tree", (_event, ctx) => restore(ctx));
+  pi.on("session_shutdown", () => reset());
+
+  pi.registerCommand("goal-check", {
+    description: "Authorize a shell command for the next goal's independent review",
+    async handler(args, ctx) {
+      if (!ctx.isIdle() || goal?.status === "active" || !args.trim()) {
+        ctx.ui.notify("Use /goal-check <trusted command> while the goal is idle or paused.", "warning");
+        return;
+      }
+      command = args.trim();
+      ctx.ui.notify("Verifier authorized for the next start or resume. It runs locally with your permissions.", "info");
+    },
+  });
+
+  pi.registerCommand("goal-fallback", {
+    description: "Authorize a backup provider/model for this session's goal, or use /goal-fallback off",
+    async handler(args, ctx) {
+      if (!ctx.isIdle()) return ctx.ui.notify("Set the backup model while Pi is idle.", "warning");
+      const text = args.trim();
+      if (text === "off") {
+        fallback = undefined;
+        return ctx.ui.notify("Goal fallback disabled.", "info");
+      }
+      const [, provider, id] = /^([^/]+)\/(.+)$/.exec(text) ?? [];
+      const model = provider && id ? ctx.modelRegistry.find(provider, id) : undefined;
+      if (!model) return ctx.ui.notify("Use /goal-fallback <configured-provider/model> or /goal-fallback off.", "warning");
+      fallback = model;
+      ctx.ui.notify(`Goal fallback authorized: ${model.provider}/${model.id}. It can receive this session's context.`, "info");
+    },
+  });
+
+  pi.registerCommand("goal", {
+    description: "Set a goal, or use /goal status|pause|resume|clear",
+    async handler(args, ctx) {
+      const text = args.trim();
+      if (!text || text === "status") {
+        ctx.ui.notify(goal ? `${goal.status}: ${goal.objective}${goal.needsCheck ? " (verifier required)" : ""}` : "No goal.", "info");
+      } else if (text === "pause" || text === "clear") {
+        if (text === "clear") {
+          const wasActive = goal?.status === "active";
+          reset();
+          command = undefined;
+          save(null, ctx);
+          if (wasActive && !ctx.isIdle()) ctx.abort();
+        } else if (goal?.status === "active") {
+          pause(ctx);
+          if (!ctx.isIdle()) ctx.abort();
+        }
+      } else if (!ctx.isIdle()) {
+        ctx.ui.notify("Wait for the current run or use /goal pause.", "warning");
+      } else if (text === "resume") {
+        if (goal?.status !== "paused" || (goal.needsCheck && !command)) {
+          ctx.ui.notify("Resume requires a paused goal and, if previously required, /goal-check <trusted command>.", "warning");
+          return;
+        }
+        start({ ...goal, status: "active", needsCheck: !!command }, ctx);
+      } else if (goal && goal.status !== "complete") {
+        ctx.ui.notify("Clear the previous goal before starting a new one.", "warning");
+      } else if (text.length > 4000) {
+        ctx.ui.notify("Goal must be at most 4000 characters.", "warning");
+      } else {
+        start({ objective: text, status: "active", needsCheck: !!command }, ctx);
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: TOOL, label: "Submit goal for review",
+    description: "When the active goal is actually done, submit a summary with paths to the evidence. Submission is not approval.",
+    parameters: Type.Object({ summary: Type.String({ minLength: 1, maxLength: 4000 }) }),
+    executionMode: "sequential",
+    async execute(_id, { summary }, signal) {
+      signal?.throwIfAborted();
+      if (goal?.status !== "active" || claim || !summary.trim()) throw new Error("No active goal ready to submit.");
+      claim = summary.trim();
+      return { content: [{ type: "text", text: "Submitted for independent review after the worker settles." }], details: {}, terminate: true };
+    },
+  });
+
+  const message = (content: string) => ({ type: "custom_message" as const, customType: ENTRY, content, display: true });
+
+  pi.on("before_agent_start", (_event, ctx) => {
+    if (backoff === undefined) return;
+    clearBackoff();
+    ctx.ui.setStatus(ENTRY, "goal: active");
+  });
+
+  pi.on("turn_end", (event, ctx) => {
+    if (goal?.status !== "active") return;
+    if (event.outcome === "error") {
+      const error = event.message;
+      if (error.role !== "assistant") {
+        failure = undefined;
+        return;
+      }
+      const text = error.errorMessage ?? "";
+      failure = isContextOverflow(error, ctx.model?.contextWindow ?? 0) ? undefined
+        : ACCOUNT_ERROR.test(text) || NO_KEY.test(text) ? "account"
+        : "retry";
+      return;
+    }
+    if (event.outcome !== "completed") return;
+    failure = undefined;
+    retries = waitedMs = 0;
+    if (++turns >= MAX_TURNS && !claim) {
+      pause(ctx, "Goal paused at the 30-turn limit. Use /goal resume to continue.");
+      ctx.abort();
+    }
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (goal?.status !== "active") return;
+    const current = goal;
+    if (event.outcome !== "completed") {
+      if (event.outcome !== "error") return pause(ctx, "Goal paused after cancellation.");
+      const resume = message(`Resume the active goal after an API failure: ${current.objective}\nContinue from existing work and tool results. Do not repeat completed actions.`);
+      if (ctx.hasPendingMessages()) return;
+      if (failure === "retry" && waitedMs < RETRY_BUDGET && (ctx.mode === "tui" || ctx.mode === "rpc")) {
+        const ms = Math.min(2 * MINUTE * 2 ** retries, MAX_RETRY_DELAY, RETRY_BUDGET - waitedMs);
+        ctx.ui.setStatus(ENTRY, `goal: retry ${retries + 1} in ${ms / MINUTE}m`);
+        backoff = setTimeout(function retryGoal() {
+          backoff = undefined;
+          if (goal !== current) return;
+          if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+            pause(ctx, "Goal paused because Pi was busy at retry time. Use /goal resume when ready.");
+            return;
+          }
+          retries++;
+          waitedMs += ms;
+          ctx.ui.setStatus(ENTRY, "goal: active");
+          pi.sendMessage(resume, { triggerTurn: true });
+        }, ms);
+        backoff.unref();
+        return;
+      }
+      if (failure === "account" && fallback &&
+        (fallback.provider !== ctx.model?.provider || fallback.id !== ctx.model?.id)) {
+        const backup = fallback;
+        const switched = await pi.setModel(backup).catch(() => false);
+        if (goal !== current) return;
+        if (switched) {
+          ctx.ui.notify(`Goal switched to ${backup.provider}/${backup.id} after an account error.`, "info");
+          return ctx.hasPendingMessages() ? undefined : { entries: [...event.entries, resume], continue: true };
+        }
+      }
+      return pause(ctx, failure === "account"
+        ? "Goal paused after an account error. Restore access or switch models, then use /goal resume."
+        : waitedMs >= RETRY_BUDGET
+          ? "Goal paused after 12 hours of retry waits. Use /goal resume once the API is available."
+          : "Goal paused after an API error. Use /goal resume once the API is available.");
+    }
+    if (ctx.hasPendingMessages()) return;
+    const submission = claim;
+    claim = undefined;
+    if (submission) {
+      const controller = new AbortController();
+      review = controller;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000), ...(ctx.signal ? [ctx.signal] : [])]);
+      try {
+        ctx.ui.setStatus(ENTRY, "goal: reviewing");
+        reviews++;
+        if (current.needsCheck && !command) throw new Error("Verifier authorization is missing.");
+        const result = await auditGoal(pi, ctx, current.objective, submission, current.reviewHistory ?? [], command, signal);
+        if (goal !== current) return;
+        signal.throwIfAborted();
+        const reviewed = recordReview(current, {
+          claim: submission, verdict: result.approved ? "approve" : "reject", reason: result.reason,
+          ...(result.reviewerReason ? { reviewerReason: result.reviewerReason } : {}),
+        });
+        if (result.approved) {
+          reset();
+          command = undefined;
+          const done = { ...reviewed, status: "complete" as const };
+          goal = done;
+          ctx.ui.setStatus(ENTRY, "goal: complete");
+          return { entries: [...event.entries, { type: "custom" as const, customType: ENTRY, data: done }, message(`Goal approved: ${result.reason}`)] };
+        }
+        if (reviews >= MAX_REVIEWS || turns >= MAX_TURNS) {
+          goal = reviewed;
+          pause(ctx, "Goal paused at the review or turn limit. Use /goal resume to continue.");
+          return { entries: [...event.entries, message(`Goal rejected: ${result.reason}`)] };
+        }
+        save(reviewed, ctx);
+        return { entries: [...event.entries, message(`Goal rejected: ${result.reason}\nAddress the review findings against the original goal before submitting again.`)], continue: true };
+      } catch {
+        if (goal === current) {
+          goal = recordReview(current, { claim: submission, verdict: "error", reason: "The review did not produce a valid verdict." });
+          pause(ctx, "Goal review could not complete. Goal remains open; use /goal resume to retry.");
+        }
+        return;
+      } finally {
+        if (review === controller) review = undefined;
+      }
+    }
+    const reminder = `Continue the active goal: ${current.objective}\nWhen verified, call ${TOOL} with the concrete evidence.`;
+    return { entries: [...event.entries, message(reminder)], continue: true };
+  });
+
+  pi.on("agent_settled", (event, ctx) => {
+    if (event.aborted && goal?.status === "active") pause(ctx, "Goal paused after cancellation.");
+  });
+}

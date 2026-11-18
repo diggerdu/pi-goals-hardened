@@ -1,0 +1,14 @@
+{
+  "name": "pi-maintain-goal",
+  "private": true,
+  "description": "Goal extension with independent completion review and API backoff for Pi",
+  "keywords": ["pi-package"],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./goal/extension.ts"]
+  }
+}
