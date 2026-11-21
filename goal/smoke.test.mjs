@@ -21,6 +21,9 @@ test("Pi RPC: gated completion, bounded gateway retries and opt-in account fallb
   const check = () => tool("run_verifier", {});
   const read = () => tool("read_evidence", { path: "evidence.txt" });
   const approve = () => ({ content: '{"verdict":"approve","reason":"I checked evidence.txt."}' });
+  const reviewVerdict = (verdict, reason) => () => ({ content: JSON.stringify({ verdict, reason }) });
+  const statement = "No new materials. The missing capture blocks the goal.";
+  const nextStep = "Check evidence.txt for an archived capture before requesting new access.";
   const unavailable = () => ({ status: 503, code: "service_unavailable" });
   const quota = () => ({ status: 429, code: "insufficient_quota" });
   const unclear = () => ({ status: 400, code: "gateway_rejected_request" });
@@ -57,6 +60,9 @@ test("Pi RPC: gated completion, bounded gateway retries and opt-in account fallb
     const provider = id => ({ baseUrl: url, api: "openai-completions", apiKey: "mock-key",
       models: [{ id, name: id, reasoning: id === "goal-backup", contextWindow: 32_000, maxTokens: 4096 }],
     });
+    await writeFile(join(work, "AGENTS.md"), "PROJECT_AGENTS_MUST_NOT_LOAD_IN_REVIEW");
+    await mkdir(join(agent, "skills", "review-test"), { recursive: true });
+    await writeFile(join(agent, "skills", "review-test", "SKILL.md"), "---\nname: review-test\ndescription: REVIEW_SKILL_MUST_NOT_LOAD\n---\nDo not load this in review.\n");
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { mock: provider("goal-test"), backup: provider("goal-backup") } }));
     await writeFile(join(agent, "settings.json"), JSON.stringify({ retry: { maxRetries: 1, baseDelayMs: 10 } }));
     // Accelerate only Goal's retry timer; the status records the real planned delays.
@@ -191,6 +197,42 @@ test("Pi RPC: gated completion, bounded gateway retries and opt-in account fallb
     await rpc("prompt", { message: "/goal pause" });
     await delay(400);
     assert.equal(replies.length, requests.length);
+
+    const beforeLongRun = requests.length;
+    replies.push(...Array(31).fill(() => tool("read", { path: "evidence.txt" })), submit, check, read, approve);
+    await run("/goal resume", completed);
+    assert.equal(requests.length - beforeLongRun, 35);
+
+    const beforeBlocked = requests.length;
+    const blocker = "The archive has no capture. Provide the original capture to resume.";
+    const explicit = "I tried the archive. There is no capture; I need the original input.";
+    replies.push(() => ({ content: statement }), read, reviewVerdict("reject", nextStep),
+      () => submit(explicit), read, reviewVerdict("blocked", blocker));
+    await run("/goal Verify the missing capture.", e => e.statusText === "goal: paused");
+    assert.equal(requests.length - beforeBlocked, 6);
+    assert.deepEqual(reviewInput(requests[beforeBlocked + 1]), {
+      originalObjective: "Verify the missing capture.", currentSubmission: statement, previousReviews: [],
+    });
+    const firstReview = JSON.stringify(requests[beforeBlocked + 1].messages);
+    assert.match(firstReview, /Challenge a claimed blocker/);
+    assert.doesNotMatch(firstReview, /PROJECT_AGENTS_MUST_NOT_LOAD_IN_REVIEW|REVIEW_SKILL_MUST_NOT_LOAD/);
+    assert.match(JSON.stringify(requests[beforeBlocked].messages), /verified or genuinely blocked/);
+    assert.match(JSON.stringify(requests[beforeBlocked + 3].messages), /Check evidence\.txt for an archived capture/);
+    assert.equal(reviewInput(requests[beforeBlocked + 4]).currentSubmission, explicit);
+    const blockedMessages = (await rpc("get_messages")).messages;
+
+    const beforeLimit = requests.length;
+    replies.push(...Array(3).fill([() => ({ content: statement }), reviewVerdict("reject", nextStep)]).flat());
+    await run("/goal resume", e => e.message?.includes?.("Goal paused at the review limit"));
+    assert.equal(requests.length - beforeLimit, 6);
+    assert.ok(reviewInput(requests[beforeLimit + 1]).previousReviews.some(entry => entry.verdict === "blocked"));
+
+    await rpc("prompt", { message: "/goal clear" });
+    const beforeImplicit = requests.length;
+    replies.push(() => ({ content: "evidence.txt contains the required line." }), read, approve);
+    await run("/goal Verify evidence.txt contains done.", completed);
+    assert.equal(requests.length - beforeImplicit, 3);
+    assert.equal(reviewInput(requests[beforeImplicit + 1]).currentSubmission, "evidence.txt contains the required line.");
   } finally {
     if (child) {
       child.stdin.end();

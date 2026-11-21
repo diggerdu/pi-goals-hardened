@@ -5,7 +5,7 @@ import { auditGoal, type AuditAttempt } from "./audit.ts";
 
 const ENTRY = "maintain-goal-v1";
 const TOOL = "submit_goal";
-const MAX_TURNS = 30;
+const SUBMIT_INSTRUCTION = `Call ${TOOL} when the goal is verified or genuinely blocked. Include concrete evidence; if blocked, explain what you tried, what is missing, and what would unlock the work. Do not claim completion while blocked.`;
 const MAX_REVIEWS = 3;
 const REVIEW_HISTORY_LIMIT = 6;
 const MINUTE = 60_000;
@@ -28,7 +28,7 @@ function readReviewHistory(value: unknown): AuditAttempt[] {
   if (!Array.isArray(value)) return [];
   return value.slice(-REVIEW_HISTORY_LIMIT).flatMap(attempt => {
     if (!attempt || typeof attempt.claim !== "string" || typeof attempt.reason !== "string" ||
-      (attempt.verdict !== "approve" && attempt.verdict !== "reject" && attempt.verdict !== "error")) return [];
+      (attempt.verdict !== "approve" && attempt.verdict !== "reject" && attempt.verdict !== "blocked" && attempt.verdict !== "error")) return [];
     return [{
       claim: attempt.claim.slice(0, 4000), verdict: attempt.verdict, reason: attempt.reason.slice(0, 2000),
       ...(typeof attempt.reviewerReason === "string" ? { reviewerReason: attempt.reviewerReason.slice(0, 2000) } : {}),
@@ -45,6 +45,7 @@ export default function goalExtension(pi: ExtensionAPI) {
   let goal: Goal | null = null;
   let command: string | undefined;
   let claim: string | undefined;
+  let lastStatement: string | undefined;
   let review: AbortController | undefined;
   let backoff: ReturnType<typeof setTimeout> | undefined;
   let fallback: {
@@ -56,7 +57,6 @@ export default function goalExtension(pi: ExtensionAPI) {
   let failure: "account" | "retry" | undefined;
   let retries = 0;
   let waitedMs = 0;
-  let turns = 0;
   let reviews = 0;
 
   function clearBackoff() {
@@ -67,8 +67,8 @@ export default function goalExtension(pi: ExtensionAPI) {
   function reset() {
     review?.abort();
     clearBackoff();
-    claim = failure = failureSince = undefined;
-    turns = reviews = retries = waitedMs = 0;
+    claim = lastStatement = failure = failureSince = undefined;
+    reviews = retries = waitedMs = 0;
   }
 
   function save(next: Goal | null, ctx: ExtensionContext) {
@@ -86,7 +86,7 @@ export default function goalExtension(pi: ExtensionAPI) {
   function start(next: Goal, ctx: ExtensionContext) {
     reset();
     save(next, ctx);
-    pi.sendMessage({ customType: ENTRY, content: `Active goal:\n${next.objective}\nWhen verified, call ${TOOL} with the concrete evidence.`, display: true }, { triggerTurn: true });
+    pi.sendMessage({ customType: ENTRY, content: `Active goal:\n${next.objective}\n${SUBMIT_INSTRUCTION}`, display: true }, { triggerTurn: true });
   }
 
   function restore(ctx: ExtensionContext) {
@@ -199,7 +199,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 
   pi.registerTool({
     name: TOOL, label: "Submit goal for review",
-    description: "When the active goal is actually done, submit a summary with paths to the evidence. Submission is not approval.",
+    description: "Submit verified completion or a genuine blocker for independent review. Provide concrete evidence, what you tried, and what is still needed. Submission is not approval.",
     parameters: Type.Object({ summary: Type.String({ minLength: 1, maxLength: 4000 }) }),
     executionMode: "sequential",
     async execute(_id, { summary }, signal) {
@@ -218,6 +218,8 @@ export default function goalExtension(pi: ExtensionAPI) {
     ctx.ui.setStatus(ENTRY, "goal: active");
   });
 
+  pi.on("agent_start", () => { lastStatement = undefined; });
+
   pi.on("turn_end", (event, ctx) => {
     if (goal?.status !== "active") return;
     if (event.outcome === "error") {
@@ -233,12 +235,11 @@ export default function goalExtension(pi: ExtensionAPI) {
       return;
     }
     if (event.outcome !== "completed") return;
+    if (event.message.role === "assistant") {
+      lastStatement = event.message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n").trim().slice(0, 4000);
+    }
     failure = failureSince = undefined;
     retries = waitedMs = 0;
-    if (++turns >= MAX_TURNS && !claim) {
-      pause(ctx, "Goal paused at the 30-turn limit. Use /goal resume to continue.");
-      ctx.abort();
-    }
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
@@ -291,50 +292,43 @@ export default function goalExtension(pi: ExtensionAPI) {
           : "Goal paused after an API error. Use /goal resume once the API is available.");
     }
     if (ctx.hasPendingMessages()) return;
-    const submission = claim;
-    claim = undefined;
-    if (submission) {
-      const controller = new AbortController();
-      review = controller;
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000), ...(ctx.signal ? [ctx.signal] : [])]);
-      try {
-        ctx.ui.setStatus(ENTRY, "goal: reviewing");
-        reviews++;
-        if (current.needsCheck && !command) throw new Error("Verifier authorization is missing.");
-        const result = await auditGoal(pi, ctx, current.objective, submission, current.reviewHistory ?? [], command, signal);
-        if (goal !== current) return;
-        signal.throwIfAborted();
-        const reviewed = recordReview(current, {
-          claim: submission, verdict: result.approved ? "approve" : "reject", reason: result.reason,
-          ...(result.reviewerReason ? { reviewerReason: result.reviewerReason } : {}),
-        });
-        if (result.approved) {
-          reset();
-          command = undefined;
-          const done = { ...reviewed, status: "complete" as const };
-          goal = done;
-          ctx.ui.setStatus(ENTRY, "goal: complete");
-          return { entries: [...event.entries, { type: "custom" as const, customType: ENTRY, data: done }, message(`Goal approved: ${result.reason}`)] };
-        }
-        if (reviews >= MAX_REVIEWS || turns >= MAX_TURNS) {
-          goal = reviewed;
-          pause(ctx, "Goal paused at the review or turn limit. Use /goal resume to continue.");
-          return { entries: [...event.entries, message(`Goal rejected: ${result.reason}`)] };
-        }
-        save(reviewed, ctx);
-        return { entries: [...event.entries, message(`Goal rejected: ${result.reason}\nAddress the review findings against the original goal before submitting again.`)], continue: true };
-      } catch {
-        if (goal === current) {
-          goal = recordReview(current, { claim: submission, verdict: "error", reason: "The review did not produce a valid verdict." });
-          pause(ctx, "Goal review could not complete. Goal remains open; use /goal resume to retry.");
-        }
-        return;
-      } finally {
-        if (review === controller) review = undefined;
+    const submission = claim ?? (lastStatement || "The worker stopped without a final statement.");
+    claim = lastStatement = undefined;
+    const controller = new AbortController();
+    review = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000), ...(ctx.signal ? [ctx.signal] : [])]);
+    try {
+      ctx.ui.setStatus(ENTRY, "goal: reviewing");
+      reviews++;
+      if (current.needsCheck && !command) throw new Error("Verifier authorization is missing.");
+      const result = await auditGoal(pi, ctx, current.objective, submission, current.reviewHistory ?? [], command, signal);
+      if (goal !== current) return;
+      signal.throwIfAborted();
+      const reviewed = recordReview(current, { claim: submission, ...result });
+      if (result.verdict === "approve") {
+        reset();
+        command = undefined;
+        const done = { ...reviewed, status: "complete" as const };
+        goal = done;
+        ctx.ui.setStatus(ENTRY, "goal: complete");
+        return { entries: [...event.entries, { type: "custom" as const, customType: ENTRY, data: done }, message(`Goal approved: ${result.reason}`)], continue: false };
       }
+      if (result.verdict === "blocked" || reviews >= MAX_REVIEWS) {
+        goal = reviewed;
+        pause(ctx, result.verdict === "blocked" ? "Goal paused on a verified blocker. See the review before resuming." : "Goal paused at the review limit. Use /goal resume to continue.");
+        return { entries: [...event.entries, message(`Goal ${result.verdict === "blocked" ? "blocked" : "rejected"}: ${result.reason}`)], continue: false };
+      }
+      save(reviewed, ctx);
+      return { entries: [...event.entries, message(`Goal rejected: ${result.reason}\nAddress the review findings against the original goal. ${SUBMIT_INSTRUCTION}`)], continue: true };
+    } catch {
+      if (goal === current) {
+        goal = recordReview(current, { claim: submission, verdict: "error", reason: "The review did not produce a valid verdict." });
+        pause(ctx, "Goal review could not complete. Goal remains open; use /goal resume to retry.");
+      }
+      return { continue: false };
+    } finally {
+      if (review === controller) review = undefined;
     }
-    const reminder = `Continue the active goal: ${current.objective}\nWhen verified, call ${TOOL} with the concrete evidence.`;
-    return { entries: [...event.entries, message(reminder)], continue: true };
   });
 
   pi.on("agent_settled", (event, ctx) => {
