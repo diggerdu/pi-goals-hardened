@@ -1,23 +1,28 @@
-# 自研 Pi Goal 扩展
+# pi-goals-hardened（自研 Pi Goal 扩展）
 
-[研究入口](../GOALS.md) · 实验版，验证环境：Pi 1.5.2。
+[English README](../README.md) · [研究入口](../GOALS.md)
 
 ## 安装
 
-从本 Git 仓库部署时，在该仓库目录执行：
-
 ```sh
-git archive HEAD package.json goal/extension.ts goal/audit.ts | tar -x -C ~/.pi/agent/extensions/pi-maintain-goal
+# 从 npm 安装（推荐）
+pi install npm:pi-goals-hardened
+
+# 仅在本次会话试用（不写入配置）
+pi -e npm:pi-goals-hardened
+
+# 或从 GitHub 安装
+pi install git:github.com/diggerdu/pi-goals-hardened
 ```
 
-先建立目标目录；这些文件由 Pi 自动发现。已有会话用 `/reload` 加载，不要同时安装其他占用 `/goal` 的扩展。不要同时用 `pi install` 注册同一份部署。
+已有会话用 `/reload` 加载，不要同时安装其他占用 `/goal` 的扩展。
 
-## 试跑
+## 本地开发试跑
 
-在可信的测试工作区启动。`--no-extensions` 关闭其他扩展（包括现有缓存和服务档扩展），避免多个 `/goal` 同时注册；`-e` 仍会显式加载本扩展。
+在可信的测试工作区启动。`--no-extensions` 关闭其他扩展，避免多个 `/goal` 同时注册；`-e` 仍会显式加载本扩展。
 
 ```sh
-pi --no-extensions -e /home/alex/Repos/pi_maintain/goal/extension.ts
+pi --no-extensions -e ./goal/extension.ts
 ```
 
 ```text

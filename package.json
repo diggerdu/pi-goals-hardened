@@ -1,14 +1,43 @@
 {
-  "name": "pi-maintain-goal",
-  "private": true,
-  "description": "Goal extension with independent completion review and API backoff for Pi",
-  "keywords": ["pi-package"],
+  "name": "pi-goals-hardened",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Goal mode for Pi with independent completion review, pause and resume, and bounded retries after API failures.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "goal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/diggerdu/pi-goals-hardened.git"
+  },
+  "homepage": "https://github.com/diggerdu/pi-goals-hardened#readme",
+  "bugs": {
+    "url": "https://github.com/diggerdu/pi-goals-hardened/issues"
+  },
+  "files": [
+    "goal/extension.ts",
+    "goal/audit.ts",
+    "goal/README.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test goal/smoke.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },
   "pi": {
-    "extensions": ["./goal/extension.ts"]
+    "extensions": [
+      "./goal/extension.ts"
+    ]
   }
 }
